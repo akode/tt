@@ -1,17 +1,15 @@
 ---
-date: {{ date }}
+date: 2026-06-06
 ---
 
 ## Work
 
-## Home
-## Work
-- 08:00-09:00 Task1
-- 14:16-15:30 Block2
+- 08:00 - 09:00: Task1
+- 14:30 - 15:30: Block2
 Some text with a duration: 1h 5m
 
 ## Home
-- 20:00-20:10 Meditation
+
+- 20:00 - 20:30: Meditation
 - NotATime
 - 50m
-
