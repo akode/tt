@@ -67,51 +67,207 @@ fn heading_text(children: &Vec<Node>) -> String {
         .to_string()
 }
 
-    /// Recursively sums time entries inside list nodes.
-/// Recursively processes list items to find time slots and sum their durations.
-fn list_time_total(items: &Vec<Node>) -> f32 {
-    items.iter().fold(0.0, |acc, node| match node {
-        Node::List(List {
-            children,
-            position: _,
-            ordered: _,
-            start: _,
-            spread: _,
-        }) => acc + list_time_total(children),
-        Node::ListItem(ListItem {
-            children,
-            position: _,
-            spread: _,
-            checked: _,
-        }) => acc + list_time_total(children),
-        Node::Paragraph(Paragraph {
-            children,
-            position: _,
-        }) => acc + list_time_total(children),
-        Node::Text(Text { value, position: _ }) => {
-            let re =
-                Regex::new(r"(?<start>[0-9]{1,2}:[0-5][0-9]) - (?<end>[0-9]{1,2}:[0-5][0-9]):")
-                    .expect("Invalid regex");
+#[derive(Clone)]
+struct TimeEntry {
+    start: chrono::NaiveTime,
+    end: Option<chrono::NaiveTime>,
+    line: usize,
+    text: String,
+}
 
-            if let Some(captures) = re.captures(value) {
-                let start_str = captures.name("start").unwrap().as_str();
-                let end_str = captures.name("end").unwrap().as_str();
+struct PendingEntry {
+    start: chrono::NaiveTime,
+    line: usize,
+    text: String,
+}
 
-                let start_time = chrono::NaiveTime::parse_from_str(start_str, "%H:%M")
-                    .expect("Invalid start time format");
-                let end_time = chrono::NaiveTime::parse_from_str(end_str, "%H:%M")
-                    .expect("Invalid end time format");
+#[derive(Default)]
+struct TimeScan {
+    total: f32,
+    pending: Option<PendingEntry>,
+}
 
-                let duration = end_time - start_time;
-                let hours = duration.num_minutes() as f32 / 60.0;
-
-                acc + hours
-            } else {
-                acc
-            }
+impl TimeScan {
+    fn add_entry(&mut self, entry: TimeEntry) {
+        if let Some(pending) = self.pending.take() {
+            self.total += time_diff_hours(pending.start, entry.start);
         }
-        _ => acc,
-    })
+
+        if let Some(end) = entry.end {
+            self.total += time_diff_hours(entry.start, end);
+        } else {
+            self.pending = Some(PendingEntry {
+                start: entry.start,
+                line: entry.line,
+                text: entry.text,
+            });
+        }
+    }
+
+    fn finish(self) -> Result<f32> {
+        if let Some(pending) = self.pending {
+            return Err(anyhow::anyhow!(
+                "Missing end time for entry on line {}: {}",
+                pending.line,
+                pending.text
+            ));
+        }
+
+        Ok(self.total)
+    }
+}
+
+fn time_diff_hours(start: chrono::NaiveTime, end: chrono::NaiveTime) -> f32 {
+    let duration = end - start;
+    duration.num_minutes() as f32 / 60.0
+}
+
+fn extract_time_entry(nodes: &Vec<Node>) -> Option<TimeEntry> {
+    let re = Regex::new(r"(?<start>[0-9]{1,2}:[0-5][0-9])(?: - (?<end>[0-9]{1,2}:[0-5][0-9]))?:")
+        .expect("Invalid regex");
+
+    for node in nodes {
+        match node {
+            Node::Text(Text { value, position }) => {
+                if let Some(captures) = re.captures(value) {
+                    let start_str = captures.name("start").unwrap().as_str();
+                    let start = chrono::NaiveTime::parse_from_str(start_str, "%H:%M")
+                        .expect("Invalid start time format");
+                    let end = captures.name("end").map(|end| {
+                        chrono::NaiveTime::parse_from_str(end.as_str(), "%H:%M")
+                            .expect("Invalid end time format")
+                    });
+                    let line = position
+                        .as_ref()
+                        .map(|position| position.start.line)
+                        .unwrap_or(0);
+
+                    return Some(TimeEntry {
+                        start,
+                        end,
+                        line,
+                        text: value.clone(),
+                    });
+                }
+            }
+            Node::Paragraph(Paragraph {
+                children,
+                position: _,
+            }) => {
+                if let Some(entry) = extract_time_entry(children) {
+                    return Some(entry);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn first_text_with_line(nodes: &Vec<Node>, fallback_line: usize) -> (String, usize) {
+    for node in nodes {
+        match node {
+            Node::Text(Text { value, position }) => {
+                let line = position
+                    .as_ref()
+                    .map(|position| position.start.line)
+                    .unwrap_or(fallback_line);
+                return (value.clone(), line);
+            }
+            Node::Paragraph(Paragraph {
+                children,
+                position: _,
+            })
+            | Node::ListItem(ListItem {
+                children,
+                position: _,
+                spread: _,
+                checked: _,
+            })
+            | Node::Heading(Heading {
+                children,
+                position: _,
+                depth: _,
+            })
+            | Node::List(List {
+                children,
+                position: _,
+                ordered: _,
+                start: _,
+                spread: _,
+            }) => {
+                let (text, line) = first_text_with_line(children, fallback_line);
+                if !text.is_empty() {
+                    return (text, line);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    ("<empty entry>".to_string(), fallback_line)
+}
+
+fn scan_list_items(items: &Vec<Node>, scan: &mut TimeScan) -> Result<()> {
+    for node in items {
+        match node {
+            Node::ListItem(ListItem {
+                children,
+                position,
+                spread: _,
+                checked: _,
+            }) => {
+                if let Some(entry) = extract_time_entry(children) {
+                    scan.add_entry(entry);
+                } else if scan.pending.is_some() {
+                    let pending = scan.pending.as_ref().expect("Pending entry must exist");
+                    let fallback_line = position
+                        .as_ref()
+                        .map(|position| position.start.line)
+                        .unwrap_or(0);
+                    let (text, line) = first_text_with_line(children, fallback_line);
+                    return Err(anyhow::anyhow!(
+                        "Missing end time for entry on line {}: {}. Next entry on line {} has no time: {}",
+                        pending.line,
+                        pending.text,
+                        line,
+                        text
+                    ));
+                }
+
+                for child in children {
+                    if let Node::List(List {
+                        children,
+                        position: _,
+                        ordered: _,
+                        start: _,
+                        spread: _,
+                    }) = child
+                    {
+                        scan_list_items(children, scan)?;
+                    }
+                }
+            }
+            Node::List(List {
+                children,
+                position: _,
+                ordered: _,
+                start: _,
+                spread: _,
+            }) => scan_list_items(children, scan)?,
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+/// Recursively processes list items to find time slots and sum their durations.
+fn list_time_total(items: &Vec<Node>) -> Result<f32> {
+    let mut scan = TimeScan::default();
+    scan_list_items(items, &mut scan)?;
+    scan.finish()
 }
 
 /// Collects time totals per H2 heading in file order.
@@ -144,7 +300,7 @@ fn process_nodes(items: &Vec<Node>) -> Result<Vec<(String, f32)>> {
                 let section = current_heading
                     .clone()
                     .unwrap_or_else(|| "Ungrouped".to_string());
-                let subtotal = list_time_total(children);
+                let subtotal = list_time_total(children)?;
 
                 if subtotal > 0.0 {
                     if let Some((_, total)) = totals
@@ -181,8 +337,33 @@ mod tests {
             let count = process_nodes(nodes).unwrap();
             assert_eq!(
                 count,
-                vec![("Work".to_string(), 2.0), ("Home".to_string(), 0.5)]
+                vec![("Work".to_string(), 2.5), ("Home".to_string(), 0.5)]
             );
+        }
+    }
+
+    #[test]
+    fn process_nodes_errors_when_open_entry_is_not_followed_by_timed_entry() {
+        let content = r#"---
+date: 2026-06-06
+---
+
+## Work
+
+- 14:00: Quick discussion
+- NotATime
+"#;
+
+        let document: Document<Frontmatter> =
+            YamlFrontMatter::parse::<Frontmatter>(content).unwrap();
+        let mdast = to_mdast(&document.content, &ParseOptions::default())
+            .expect("Unable to parse markdown");
+
+        if let Some(nodes) = mdast.children() {
+            let err = process_nodes(nodes).unwrap_err().to_string();
+            assert!(err.contains("Missing end time for entry on line"));
+            assert!(err.contains("14:00: Quick discussion"));
+            assert!(err.contains("NotATime"));
         }
     }
 }
